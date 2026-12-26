@@ -401,9 +401,112 @@ def _featurize_row(
     return compute_position_features(board, prior_out, cp_scores, row, top_k=top_k)
 
 
-def _featurize_shard_worker(payload: dict[str, Any]) -> list[tuple[int, dict[str, np.ndarray]]]:
-    """Worker processing a list of (orig_idx, row) grouped by game for Allie KV-cache locality."""
+_WORKER_PRIOR: FrozenPrior | None = None
+_WORKER_ANNOTATOR: StockfishAnnotator | None = None
+
+
+def _cleanup_featurize_worker(*, force: bool = False) -> None:
+    global _WORKER_ANNOTATOR
+    ann = _WORKER_ANNOTATOR
+    _WORKER_ANNOTATOR = None
+    if ann is None:
+        return
+    if not force:
+        try:
+            ann.close()
+            return
+        except Exception:
+            pass
+    # Non-blocking fallback for atexit (python-chess quit() can deadlock during shutdown).
+    try:
+        transport = getattr(ann.engine, "transport", None)
+        if transport is not None:
+            pid = transport.get_pid()
+            if pid:
+                import os
+                import signal
+
+                os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+
+
+def _shutdown_featurize_worker(barrier: Any | None = None) -> bool:
+    if barrier is not None:
+        try:
+            barrier.wait(timeout=10.0)
+        except Exception:
+            pass
+    _cleanup_featurize_worker(force=False)
+    return True
+
+
+def _init_featurize_worker(config: dict[str, Any]) -> None:
+    import atexit
+
+    global _WORKER_PRIOR, _WORKER_ANNOTATOR
+    prior_type: str = config["prior_type"]
+    allie_repo: str = config["allie_repo"]
+    allie_search: int = int(config["allie_search"])
+    use_stockfish: bool = bool(config["use_stockfish"])
+    stockfish_path: str | None = config["stockfish_path"]
+    depth: int = int(config["depth"])
+    time_limit: float = float(config["time_limit"])
+
+    if prior_type == "allie22":
+        _WORKER_PRIOR = Allie22Prior(
+            allie_repo,
+            search=allie_search,
+            threads=1,
+            spin=0.0,
+            backend="rust",
+        )
+    else:
+        _WORKER_PRIOR = HeuristicPrior()
+
+    _WORKER_ANNOTATOR = None
+    if use_stockfish:
+        _WORKER_ANNOTATOR = StockfishAnnotator(
+            stockfish_path=stockfish_path,
+            depth=depth,
+            time_limit=time_limit,
+            threads=1,
+        )
+    atexit.register(lambda: _cleanup_featurize_worker(force=True))
+
+
+def _featurize_chunk_worker(payload: dict[str, Any]) -> dict[str, Any]:
+    """Worker featurizing one game-aligned chunk using persistent Allie + Stockfish instances."""
+    import os
+
+    assert _WORKER_PRIOR is not None, "Featurize worker prior not initialized"
+    chunk_idx: int = int(payload["chunk_idx"])
     items: list[tuple[int, dict[str, Any]]] = payload["items"]
+    top_k: int = int(payload["top_k"])
+    chunk_path_str: str | None = payload["chunk_path"]
+
+    orig_indices: list[int] = []
+    feats: list[dict[str, np.ndarray]] = []
+    for orig_idx, row in items:
+        orig_indices.append(int(orig_idx))
+        feats.append(_featurize_row(row, _WORKER_PRIOR, _WORKER_ANNOTATOR, top_k))
+
+    keys = list(feats[0].keys())
+    stacked: dict[str, np.ndarray] = {k: np.stack([f[k] for f in feats], axis=0) for k in keys}
+    stacked["orig_indices"] = np.array(orig_indices, dtype=np.int64)
+
+    if chunk_path_str is not None:
+        cp = Path(chunk_path_str)
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cp.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp, **stacked)
+        os.replace(tmp, cp)
+
+    return {"chunk_idx": chunk_idx, "chunk_path": chunk_path_str, "n_rows": len(orig_indices), "data": None if chunk_path_str else stacked}
+
+
+def _featurize_shard_worker(payload: dict[str, Any]) -> list[tuple[int, dict[str, np.ndarray]]]:
+    """Backwards-compatible single-call worker processing a list of (orig_idx, row)."""
     prior_type: str = payload["prior_type"]
     allie_repo: str = payload["allie_repo"]
     allie_search: int = int(payload["allie_search"])
@@ -413,29 +516,19 @@ def _featurize_shard_worker(payload: dict[str, Any]) -> list[tuple[int, dict[str
     time_limit: float = float(payload["time_limit"])
     top_k: int = int(payload["top_k"])
 
-    if prior_type == "allie22":
-        prior: FrozenPrior = Allie22Prior(
-            allie_repo,
-            search=allie_search,
-            threads=1,
-            spin=0.0,
-            backend="rust",
-        )
-    else:
-        prior = HeuristicPrior()
-
-    annotator: StockfishAnnotator | None = None
-    if use_stockfish:
-        annotator = StockfishAnnotator(
-            stockfish_path=stockfish_path,
-            depth=depth,
-            time_limit=time_limit,
-            threads=1,
-        )
-
+    prior: FrozenPrior = (
+        Allie22Prior(allie_repo, search=allie_search, threads=1, spin=0.0, backend="rust")
+        if prior_type == "allie22"
+        else HeuristicPrior()
+    )
+    annotator: StockfishAnnotator | None = (
+        StockfishAnnotator(stockfish_path=stockfish_path, depth=depth, time_limit=time_limit, threads=1)
+        if use_stockfish
+        else None
+    )
     results: list[tuple[int, dict[str, np.ndarray]]] = []
     try:
-        for orig_idx, row in items:
+        for orig_idx, row in payload["items"]:
             results.append((orig_idx, _featurize_row(row, prior, annotator, top_k)))
     finally:
         if annotator is not None:
@@ -493,6 +586,27 @@ def featurize_parquet(
     return stacked
 
 
+def _queue_featurize_worker(
+    worker_cfg: dict[str, Any],
+    task_q: Any,
+    result_q: Any,
+) -> None:
+    import traceback
+
+    try:
+        _init_featurize_worker(worker_cfg)
+        while True:
+            pl = task_q.get()
+            if pl is None:
+                break
+            res = _featurize_chunk_worker(pl)
+            result_q.put(("ok", res))
+    except Exception:
+        result_q.put(("err", traceback.format_exc()))
+    finally:
+        _cleanup_featurize_worker(force=False)
+
+
 def featurize_parquet_parallel(
     parquet_path: str | Path,
     *,
@@ -501,18 +615,22 @@ def featurize_parquet_parallel(
     allie_search: int = 0,
     use_stockfish: bool = True,
     stockfish_path: str | None = None,
-    depth: int = 10,
-    time_limit: float = 0.06,
+    depth: int = 8,
+    time_limit: float = 0.03,
     workers: int = 4,
     out_npz_path: str | Path | None = None,
     top_k: int = 16,
     max_rows: int | None = None,
     player_index: int = 1,
-) -> dict[str, np.ndarray]:
-    """Game-sharded parallel featurization preserving deterministic row order and KV locality."""
-    import concurrent.futures
+    chunk_games: int = 10,
+    max_chunks: int | None = None,
+) -> dict[str, np.ndarray] | None:
+    """Resumable game-chunked parallel featurization preserving deterministic order and KV locality."""
     import multiprocessing as mp
+    import os
+    import time
 
+    t0 = time.perf_counter()
     df = pd.read_parquet(parquet_path)
     if max_rows is not None and len(df) > max_rows:
         df = df.iloc[: int(max_rows)].reset_index(drop=True)
@@ -521,29 +639,69 @@ def featurize_parquet_parallel(
 
     rows = df.to_dict(orient="records")
     n_rows = len(rows)
+    stem = Path(parquet_path).stem
 
-    # Group row indices by game_id so each worker keeps full Allie KV-cache locality.
+    # Group row indices by game_id so each chunk keeps full Allie KV-cache locality.
     game_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     for idx, row in enumerate(rows):
         gid = str(row["game_id"])
         game_groups.setdefault(gid, []).append((idx, row))
-    # Sort within each game by ply for sequential KV-cache reuse.
     for gid in game_groups:
         game_groups[gid].sort(key=lambda pair: int(pair[1]["ply"]))
 
-    n_workers = max(1, min(int(workers), len(game_groups)))
-    buckets: list[list[tuple[int, dict[str, Any]]]] = [[] for _ in range(n_workers)]
-    bucket_sizes = [0] * n_workers
-    # Greedy longest-processing-time balancing by game row count.
-    for gid in sorted(game_groups, key=lambda g: -len(game_groups[g])):
-        w = int(np.argmin(bucket_sizes))
-        buckets[w].extend(game_groups[gid])
-        bucket_sizes[w] += len(game_groups[gid])
+    sorted_gids = sorted(game_groups.keys())
+    cg = max(1, int(chunk_games))
+    raw_chunks: list[list[tuple[int, dict[str, Any]]]] = []
+    for start in range(0, len(sorted_gids), cg):
+        items: list[tuple[int, dict[str, Any]]] = []
+        for gid in sorted_gids[start : start + cg]:
+            items.extend(game_groups[gid])
+        if items:
+            raw_chunks.append(items)
 
-    ordered_records: list[dict[str, np.ndarray] | None] = [None] * n_rows
-    payloads = [
-        {
-            "items": b,
+    out_path = Path(out_npz_path) if out_npz_path is not None else None
+    chunk_dir = (out_path.parent / ".chunks") if out_path is not None else None
+    chunk_prefix = f"{out_path.stem}_r{n_rows}_chunk_" if out_path is not None else ""
+    if chunk_dir is not None:
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+
+    chunk_paths: list[Path | None] = [
+        (chunk_dir / f"{chunk_prefix}{c_idx:04d}.npz") if chunk_dir is not None else None
+        for c_idx in range(len(raw_chunks))
+    ]
+
+    pending_payloads: list[dict[str, Any]] = []
+    in_memory_chunks: dict[int, dict[str, np.ndarray]] = {}
+    done_rows = 0
+    reused_chunks = 0
+    for c_idx, items in enumerate(raw_chunks):
+        cp = chunk_paths[c_idx]
+        if cp is not None and cp.is_file():
+            reused_chunks += 1
+            done_rows += len(items)
+            continue
+        pending_payloads.append(
+            {
+                "chunk_idx": c_idx,
+                "items": items,
+                "top_k": top_k,
+                "chunk_path": str(cp) if cp is not None else None,
+            }
+        )
+
+    if reused_chunks > 0:
+        print(
+            f"[features] {stem}: reusing {reused_chunks}/{len(raw_chunks)} cached chunks ({done_rows}/{n_rows} rows)",
+            flush=True,
+        )
+
+    remaining_after_batch = 0
+    if max_chunks is not None and max_chunks > 0 and len(pending_payloads) > max_chunks:
+        remaining_after_batch = len(pending_payloads) - max_chunks
+        pending_payloads = pending_payloads[:max_chunks]
+
+    if pending_payloads:
+        worker_cfg = {
             "prior_type": prior_type,
             "allie_repo": allie_repo,
             "allie_search": allie_search,
@@ -551,26 +709,94 @@ def featurize_parquet_parallel(
             "stockfish_path": stockfish_path,
             "depth": depth,
             "time_limit": time_limit,
-            "top_k": top_k,
         }
-        for b in buckets
-        if b
-    ]
+        n_workers = max(1, min(int(workers), len(pending_payloads)))
+        if n_workers == 1:
+            _init_featurize_worker(worker_cfg)
+            try:
+                for pl in pending_payloads:
+                    res = _featurize_chunk_worker(pl)
+                    done_rows += int(res["n_rows"])
+                    if res["data"] is not None:
+                        in_memory_chunks[res["chunk_idx"]] = res["data"]
+                    print(
+                        f"[features] {stem}: {done_rows}/{n_rows} rows ({time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
+            finally:
+                _cleanup_featurize_worker(force=False)
+        else:
+            ctx = mp.get_context("spawn")
+            task_q = ctx.Queue()
+            result_q = ctx.Queue()
+            for pl in pending_payloads:
+                task_q.put(pl)
+            for _ in range(n_workers):
+                task_q.put(None)
+            procs = [
+                ctx.Process(target=_queue_featurize_worker, args=(worker_cfg, task_q, result_q))
+                for _ in range(n_workers)
+            ]
+            for p in procs:
+                p.start()
+            try:
+                completed = 0
+                while completed < len(pending_payloads):
+                    status, payload_out = result_q.get()
+                    if status == "err":
+                        raise RuntimeError(f"Featurize worker failed:\n{payload_out}")
+                    completed += 1
+                    done_rows += int(payload_out["n_rows"])
+                    if payload_out["data"] is not None:
+                        in_memory_chunks[payload_out["chunk_idx"]] = payload_out["data"]
+                    print(
+                        f"[features] {stem}: {done_rows}/{n_rows} rows ({time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
+            finally:
+                for p in procs:
+                    p.join(timeout=15.0)
+                    if p.is_alive():
+                        p.terminate()
+                        p.join(timeout=5.0)
+                        if p.is_alive():
+                            p.kill()
 
-    if len(payloads) == 1:
-        res_items = _featurize_shard_worker(payloads[0])
-        for orig_idx, feat in res_items:
-            ordered_records[orig_idx] = feat
-    else:
-        ctx = mp.get_context("spawn")
-        with concurrent.futures.ProcessPoolExecutor(max_workers=len(payloads), mp_context=ctx) as pool:
-            futs = [pool.submit(_featurize_shard_worker, pl) for pl in payloads]
-            for fut in tqdm(concurrent.futures.as_completed(futs), total=len(futs), desc=f"shards:{Path(parquet_path).stem}"):
-                for orig_idx, feat in fut.result():
-                    ordered_records[orig_idx] = feat
+    if remaining_after_batch > 0:
+        print(
+            f"[features] {stem}: paused with {remaining_after_batch} chunks remaining (run again to resume)",
+            flush=True,
+        )
+        return None
 
-    assert all(r is not None for r in ordered_records), "Missing featurized row after parallel workers"
-    records = [r for r in ordered_records if r is not None]
+    # Reassemble chunks into exact original row order.
+    sample_data: dict[str, np.ndarray] | None = None
+    chunk_arrays: list[dict[str, np.ndarray]] = []
+    for c_idx in range(len(raw_chunks)):
+        cp = chunk_paths[c_idx]
+        if cp is not None:
+            with np.load(cp, allow_pickle=False) as d:
+                cdata = {k: d[k] for k in d.files}
+        else:
+            cdata = in_memory_chunks[c_idx]
+        if sample_data is None:
+            sample_data = cdata
+        chunk_arrays.append(cdata)
+
+    assert sample_data is not None, "No feature chunks produced"
+    feat_keys = [k for k in sample_data.keys() if k != "orig_indices"]
+    stacked: dict[str, np.ndarray] = {}
+    for k in feat_keys:
+        arr0 = sample_data[k]
+        stacked[k] = np.empty((n_rows,) + arr0.shape[1:], dtype=arr0.dtype)
+
+    seen_mask = np.zeros((n_rows,), dtype=bool)
+    for cdata in chunk_arrays:
+        oidx = cdata["orig_indices"]
+        seen_mask[oidx] = True
+        for k in feat_keys:
+            stacked[k][oidx] = cdata[k]
+    assert bool(seen_mask.all()), f"Missing {int((~seen_mask).sum())} rows after chunk reassembly"
 
     game_id_map: dict[str, int] = {}
     game_ids: list[int] = []
@@ -582,15 +808,22 @@ def featurize_parquet_parallel(
         game_ids.append(game_id_map[gid_str])
         player_ids.append(int(player_index))
 
-    keys = list(records[0].keys())
-    stacked: dict[str, np.ndarray] = {k: np.stack([r[k] for r in records], axis=0) for k in keys}
     stacked["game_id"] = np.array(game_ids, dtype=np.int64)
     stacked["player_id"] = np.array(player_ids, dtype=np.int64)
 
-    if out_npz_path is not None:
-        out = Path(out_npz_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(out, **stacked)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_final = out_path.with_suffix(".tmp.npz")
+        np.savez_compressed(tmp_final, **stacked)
+        os.replace(tmp_final, out_path)
+        for cp in chunk_paths:
+            if cp is not None and cp.is_file():
+                cp.unlink()
+        if chunk_dir is not None and chunk_dir.is_dir():
+            try:
+                chunk_dir.rmdir()
+            except OSError:
+                pass
 
     return stacked
 
@@ -612,12 +845,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allie-search", type=int, default=0, help="0 for Allie 2.2, >0 for Allie 2.2S")
     parser.add_argument("--stockfish", type=str, default=None, help="Path to Stockfish binary")
     parser.add_argument("--no-stockfish", action="store_true", help="Skip Stockfish annotation")
-    parser.add_argument("--depth", type=int, default=10)
-    parser.add_argument("--time-limit", type=float, default=0.06)
+    parser.add_argument("--depth", type=int, default=8)
+    parser.add_argument("--time-limit", type=float, default=0.03)
     parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument("--workers", type=int, default=1, help="Parallel game-sharded workers")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel game-chunked workers")
+    parser.add_argument("--chunk-games", type=int, default=10, help="Games per resumable checkpoint chunk")
+    parser.add_argument("--max-chunks", type=int, default=None, help="Pause after processing N pending chunks")
     parser.add_argument("--top-k", type=int, default=16)
     parser.add_argument("--max-rows", type=int, default=None)
+    parser.add_argument(
+        "--splits",
+        nargs="+",
+        choices=["train", "val", "test"],
+        default=["train", "val", "test"],
+        help="Subset of splits to featurize",
+    )
     parser.add_argument("--skip-existing", action="store_true", help="Skip splits whose NPZ already exists")
     args = parser.parse_args(argv)
 
@@ -638,18 +880,28 @@ def main(argv: list[str] | None = None) -> int:
         else "heuristic_prior"
     )
 
+    manifest_path = out_dir / "feature_manifest.json"
     split_counts: dict[str, int] = {}
+    if manifest_path.is_file():
+        try:
+            old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(old_manifest.get("splits"), dict):
+                split_counts.update({str(k): int(v) for k, v in old_manifest["splits"].items()})
+        except Exception:
+            pass
+
+    selected_splits = list(args.splits)
     if int(args.workers) > 1:
-        for split in ("train", "val", "test"):
+        for split in selected_splits:
             pq_path = data_dir / f"{args.player_id}_{split}.parquet"
             if not pq_path.exists():
-                print(f"[features] Skipping missing shard: {pq_path}")
+                print(f"[features] Skipping missing shard: {pq_path}", flush=True)
                 continue
             npz_path = out_dir / f"{args.player_id}_{split}.npz"
             if args.skip_existing and npz_path.exists():
                 with np.load(npz_path, allow_pickle=False) as existing:
                     split_counts[split] = int(len(existing["target_idx"]))
-                print(f"[features] Reusing existing {npz_path} ({split_counts[split]} rows)")
+                print(f"[features] Reusing existing {npz_path} ({split_counts[split]} rows)", flush=True)
                 continue
             stacked = featurize_parquet_parallel(
                 pq_path,
@@ -664,9 +916,13 @@ def main(argv: list[str] | None = None) -> int:
                 out_npz_path=npz_path,
                 top_k=args.top_k,
                 max_rows=args.max_rows,
+                chunk_games=args.chunk_games,
+                max_chunks=args.max_chunks,
             )
+            if stacked is None:
+                return 0
             split_counts[split] = int(len(stacked["target_idx"]))
-            print(f"[features] Wrote {npz_path} ({split_counts[split]} rows)")
+            print(f"[features] Wrote {npz_path} ({split_counts[split]} rows)", flush=True)
     else:
         prior: FrozenPrior = (
             Allie22Prior(args.allie_repo, search=args.allie_search, threads=1, spin=0.0, backend="rust")
@@ -682,16 +938,16 @@ def main(argv: list[str] | None = None) -> int:
                 threads=args.threads,
             )
         try:
-            for split in ("train", "val", "test"):
+            for split in selected_splits:
                 pq_path = data_dir / f"{args.player_id}_{split}.parquet"
                 if not pq_path.exists():
-                    print(f"[features] Skipping missing shard: {pq_path}")
+                    print(f"[features] Skipping missing shard: {pq_path}", flush=True)
                     continue
                 npz_path = out_dir / f"{args.player_id}_{split}.npz"
                 if args.skip_existing and npz_path.exists():
                     with np.load(npz_path, allow_pickle=False) as existing:
                         split_counts[split] = int(len(existing["target_idx"]))
-                    print(f"[features] Reusing existing {npz_path} ({split_counts[split]} rows)")
+                    print(f"[features] Reusing existing {npz_path} ({split_counts[split]} rows)", flush=True)
                     continue
                 stacked = featurize_parquet(
                     pq_path,
@@ -703,10 +959,17 @@ def main(argv: list[str] | None = None) -> int:
                     show_progress=True,
                 )
                 split_counts[split] = int(len(stacked["target_idx"]))
-                print(f"[features] Wrote {npz_path} ({split_counts[split]} rows)")
+                print(f"[features] Wrote {npz_path} ({split_counts[split]} rows)", flush=True)
         finally:
             if annotator is not None:
                 annotator.close()
+
+    # Keep manifest counts accurate for any split NPZs already on disk.
+    for sp in ("train", "val", "test"):
+        sp_npz = out_dir / f"{args.player_id}_{sp}.npz"
+        if sp not in split_counts and sp_npz.is_file():
+            with np.load(sp_npz, allow_pickle=False) as existing:
+                split_counts[sp] = int(len(existing["target_idx"]))
 
     manifest = {
         "player_id": args.player_id,
@@ -722,9 +985,8 @@ def main(argv: list[str] | None = None) -> int:
         "splits": split_counts,
         "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    manifest_path = out_dir / "feature_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"[features] Wrote {manifest_path}")
+    print(f"[features] Wrote {manifest_path}", flush=True)
     return 0
 
 

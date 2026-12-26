@@ -1,0 +1,45 @@
+{
+  "player_id": "magnus_carlsen",
+  "display_name": "Magnus Carlsen",
+  "total_games": 434,
+  "duplicates_dropped": 50,
+  "total_rows": 18694,
+  "clock_rows": 18694,
+  "clock_coverage": 1.0,
+  "sources": {
+    "lichess": 75,
+    "chesscom": 359
+  },
+  "time_classes": {
+    "bullet": 212,
+    "blitz": 222
+  },
+  "splits": {
+    "train": {
+      "games": 304,
+      "rows": 12925,
+      "min_timestamp_utc": 1748116153,
+      "max_timestamp_utc": 1797400910
+    },
+    "val": {
+      "games": 65,
+      "rows": 3073,
+      "min_timestamp_utc": 1797401094,
+      "max_timestamp_utc": 1797838659
+    },
+    "test": {
+      "games": 65,
+      "rows": 2696,
+      "min_timestamp_utc": 1797839010,
+      "max_timestamp_utc": 1798225027
+    }
+  },
+  "test_fen_overlap_count": 151,
+  "test_fen_overlap_rate": 0.056,
+  "files": {
+    "all": "data/processed/magnus_carlsen/magnus_carlsen_all.parquet",
+    "train": "data/processed/magnus_carlsen/magnus_carlsen_train.parquet",
+    "val": "data/processed/magnus_carlsen/magnus_carlsen_val.parquet",
+    "test": "data/processed/magnus_carlsen/magnus_carlsen_test.parquet"
+  }
+}
