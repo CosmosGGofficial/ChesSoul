@@ -147,3 +147,25 @@ def test_engine_custom_fen_and_closed_guard(tmp_path: Path) -> None:
     eng.close()
     with pytest.raises(RuntimeError, match="closed"):
         eng.analyze_position(fen=endgame_fen)
+
+
+def test_engine_stockfish_score_cache_deduplicates_calls() -> None:
+    class _CountingAnnotator:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def score_candidates(self, board: chess.Board, moves: list[str]) -> dict[str, float]:
+            self.calls += 1
+            return {m: -float(i) for i, m in enumerate(moves)}
+
+        def close(self) -> None:
+            pass
+
+    cfg = RerankerConfig(top_k=16, d_model=32, n_heads=4, n_layers=1, style_dim=16, num_players=4, dropout=0.0)
+    ann = _CountingAnnotator()
+    with ChesSoulEngine(model=StylePreservingTacticalReranker(cfg), prior=HeuristicPrior(), annotator=ann, top_k=16) as eng:
+        d1 = eng.analyze_position(moves_uci=["e2e4", "e7e5"], base_sec=180.0, clock_before_sec=120.0, temperature=0.8, rng=np.random.default_rng(7))
+        d2 = eng.analyze_position(moves_uci=["e2e4", "e7e5"], base_sec=180.0, clock_before_sec=120.0, temperature=0.8, rng=np.random.default_rng(7))
+        assert ann.calls == 1
+        assert d1.move_uci == d2.move_uci
+        assert d1.sampled_think_sec == pytest.approx(d2.sampled_think_sec, abs=1e-9)

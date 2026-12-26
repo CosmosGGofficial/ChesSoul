@@ -212,3 +212,29 @@ def test_web_counterfactual_eval_and_security(web_server) -> None:
         resp.read()
         conn.close()
         assert resp.status in {400, 403, 404}
+
+
+def test_web_favicon_no_404(web_server) -> None:
+    base_url, _, _ = web_server
+    r = requests.get(f"{base_url}/favicon.ico", timeout=5)
+    assert r.status_code in {200, 204}
+
+
+def test_web_missing_eval_dir_degrades_gracefully(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "no_eval"
+    empty_dir.mkdir()
+    cfg = RerankerConfig(top_k=16, d_model=32, n_heads=4, n_layers=1, style_dim=16, num_players=4, dropout=0.0)
+    eng = ChesSoulEngine(model=StylePreservingTacticalReranker(cfg), prior=HeuristicPrior(), annotator=None, top_k=16)
+    app = ChesSoulAppState(engine=eng, eval_dir=empty_dir, checkpoint_path="memory")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(app))
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        ev = requests.get(f"http://127.0.0.1:{port}/api/eval/summary", timeout=5)
+        assert ev.status_code == 200
+        assert ev.json()["available"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        eng.close()

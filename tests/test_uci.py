@@ -155,3 +155,15 @@ def test_uci_terminal_and_infinite_stop(tmp_path: Path) -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=3.0)
+
+
+def test_uci_ucinewgame_resets_seed_and_ignores_bad_options(tmp_path: Path) -> None:
+    ckpt = _save_tiny_checkpoint(tmp_path / "ckpt.pt")
+    with chess.engine.SimpleEngine.popen_uci(_uci_cmd(ckpt)) as engine:
+        engine.configure({"Temperature": "0.8", "Seed": 123, "ThinkTimeMode": "instant"})
+        board = chess.Board()
+        r1 = engine.play(board, chess.engine.Limit(white_clock=120.0, black_clock=120.0), game=object(), info=chess.engine.INFO_ALL)
+        r2 = engine.play(board, chess.engine.Limit(white_clock=120.0, black_clock=120.0), game=object(), info=chess.engine.INFO_ALL)
+        assert r1.move == r2.move
+        assert str(r1.info.get("string", "")) == str(r2.info.get("string", ""))
+

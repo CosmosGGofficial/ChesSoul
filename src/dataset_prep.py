@@ -623,7 +623,14 @@ def build_dataset_splits(
     duplicates_dropped = 0
     for meta, rows in games:
         gid = meta["game_id"]
-        fkey = meta["fallback_key"]
+        fkey = meta.get("fallback_key")
+        if fkey is None:
+            fkey = (
+                meta.get("timestamp_utc"),
+                meta.get("white_name"),
+                meta.get("black_name"),
+                meta.get("moves_hash") or gid,
+            )
         if gid in seen_ids or fkey in seen_fallbacks:
             duplicates_dropped += 1
             continue

@@ -446,6 +446,10 @@ def _make_handler(app: ChesSoulAppState):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
+            if path == "/favicon.ico":
+                self._send_bytes(HTTPStatus.NO_CONTENT, b"", "image/x-icon")
+                return
+
             if path == "/" or path == "/index.html":
                 idx = app.static_dir / "index.html"
                 if not idx.is_file():
