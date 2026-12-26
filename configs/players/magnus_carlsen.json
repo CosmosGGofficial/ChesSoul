@@ -1,0 +1,16 @@
+{
+  "player_id": "magnus_carlsen",
+  "display_name": "Magnus Carlsen",
+  "lichess_usernames": ["DrNykterstein"],
+  "chesscom_usernames": ["MagnusCarlsen"],
+  "otb_pgn_paths": ["data/raw/Carlsen.pgn"],
+  "otb_name_aliases": [
+    "Carlsen, Magnus",
+    "Carlsen,M",
+    "Carlsen, M.",
+    "Magnus Carlsen"
+  ],
+  "time_classes": ["bullet", "blitz", "rapid", "classical"],
+  "min_ply": 2,
+  "split_ratios": [0.7, 0.15, 0.15]
+}
