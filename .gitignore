@@ -8,6 +8,9 @@ __pycache__/
 build/
 dist/
 
+# Teamwork agent state (never commit)
+.agents/
+
 # Data & artifacts (keep tests/fixtures/ tracked)
 data/raw/
 data/processed/
@@ -21,3 +24,12 @@ results/
 *.safetensors
 *.parquet
 *.npz
+
+# Allowlist compact trained PoC release bundle (<2 MB total)
+!artifacts/
+!artifacts/magnus_carlsen_v1/
+!artifacts/magnus_carlsen_v1/chessoul_best.pt
+!artifacts/magnus_carlsen_v1/*.json
+!artifacts/magnus_carlsen_v1/*.md
+!artifacts/magnus_carlsen_v1/figures/
+!artifacts/magnus_carlsen_v1/figures/*.png

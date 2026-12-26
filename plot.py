@@ -135,14 +135,20 @@ def _plot_think_time(info: dict, preds_path: Path | None, out_path: Path) -> Non
             mask = d["has_clock"] > 0.5
             if np.any(mask):
                 t_true = d["think_time_sec"][mask]
-                t_base = np.expm1(d["base_prior_time_mu"][mask])
-                t_full = np.expm1(d["chessoul_full_time_mu"][mask])
-                max_t = float(max(t_true.max(), t_full.max(), 1.0))
+                t_base = np.expm1(np.clip(d["base_prior_time_mu"][mask], 0.0, 7.0))
+                t_full = np.expm1(np.clip(d["chessoul_full_time_mu"][mask], 0.0, 7.0))
+                p99 = float(np.percentile(np.concatenate([t_true, t_full]), 99))
+                max_t = float(max(min(p99 * 1.15, 180.0), 5.0))
+                t_true_c = np.clip(t_true, 0.0, max_t)
+                t_base_c = np.clip(t_base, 0.0, max_t)
+                t_full_c = np.clip(t_full, 0.0, max_t)
 
-                ax1.scatter(t_true, t_base, alpha=0.28, s=14, color=COLORS["base_prior"], label="Base Prior")
-                ax1.scatter(t_true, t_full, alpha=0.40, s=16, color=COLORS["chessoul_full"], label="ChesSoul Full")
+                ax1.scatter(t_true_c, t_base_c, alpha=0.25, s=12, color=COLORS["base_prior"], label="Base Prior")
+                ax1.scatter(t_true_c, t_full_c, alpha=0.35, s=14, color=COLORS["chessoul_full"], label="ChesSoul Full")
                 ax1.plot([0, max_t], [0, max_t], "k--", linewidth=1.2, label="Ideal y=x")
-                ax1.set_xlabel("Actual Think Time (s)")
+                ax1.set_xlim(0, max_t)
+                ax1.set_ylim(0, max_t)
+                ax1.set_xlabel("Actual Think Time (s, clipped @ p99)")
                 ax1.set_ylabel("Predicted Think Time (s)")
                 ax1.set_title("Predicted vs Actual Think Time")
                 ax1.legend(fontsize=8.5)
@@ -191,25 +197,32 @@ def _plot_training_curves(info: dict, out_path: Path) -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8))
     fig.suptitle("ChesSoul Training & Validation Curves", fontsize=14, fontweight="bold")
 
+    plotted = False
     for name in ("chessoul_no_clock", "chessoul_no_kl", "chessoul_full"):
-        if name not in curves:
+        if name not in curves or not curves[name]:
             continue
         hist = curves[name]
         ep = [h["epoch"] for h in hist]
         ax1.plot(ep, [h["val_move_nll"] for h in hist], linewidth=2.0, color=COLORS[name], label=f"{name} (val)")
         ax1.plot(ep, [h["train_move_nll"] for h in hist], linewidth=1.2, linestyle="--", alpha=0.65, color=COLORS[name])
         ax2.plot(ep, [h["val_time_loss"] for h in hist], linewidth=2.0, color=COLORS[name], label=f"{name} (val)")
+        plotted = True
+
+    if plotted:
+        ax1.legend(fontsize=8)
+        ax2.legend(fontsize=8)
+    else:
+        for ax in (ax1, ax2):
+            ax.text(0.5, 0.5, "No training curves recorded", ha="center", va="center", transform=ax.transAxes, color="#666")
 
     ax1.set_xlabel("Epoch")
     ax1.set_ylabel("Move NLL (nats)")
     ax1.set_title("Move Cross-Entropy (solid=val, dashed=train)")
-    ax1.legend(fontsize=8)
     ax1.grid(alpha=0.25, linestyle="--")
 
     ax2.set_xlabel("Epoch")
     ax2.set_ylabel("Think-Time Loss")
     ax2.set_title("Personalized Think-Time Loss (val)")
-    ax2.legend(fontsize=8)
     ax2.grid(alpha=0.25, linestyle="--")
 
     for ax in (ax1, ax2):

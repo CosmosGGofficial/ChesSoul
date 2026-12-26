@@ -1,19 +1,63 @@
 """Frozen base policy prior interfaces for ChesSoul.
 
 Supported backends:
-- ``Allie22Prior``: wraps ``yimingzhang/allie-2.2`` (and ``Allie 2.2S`` via ``search>0``).
+- ``Allie22Prior``: wraps ``yimingzhang/allie-2.2`` (and ``Allie 2.2S`` via ``search>0``),
+  using the native Rust ``allie-fast`` int8 CPU engine by default when ``search == 0``.
 - ``Maia3Prior``: wraps ``CSSLab/maia3`` (clock-blind ablation baseline).
-- ``HeuristicPrior``: zero-dependency deterministic chess-aware prior for CPU smoke tests.
+- ``HeuristicPrior``: zero-dependency deterministic chess-aware prior for CPU smoke tests
+  and unsupported custom-FEN / >1014-ply fallbacks.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
 
 import chess
 import numpy as np
+
+VALID_ALLIE_SEARCH_SIZES: tuple[int, ...] = (0, 16, 24, 32, 48, 64, 96, 128, 192, 256)
+MAX_ALLIE_PLIES = 1014
+_STAGE_TC_RE = re.compile(r"^(?:(\d+)/)?(\d+(?:\.\d+)?)(?:\+(\d+(?:\.\d+)?))?$")
+
+
+class AllieUnsupportedPositionError(ValueError):
+    """Raised when a position cannot be encoded by Allie 2.2 (custom FEN, mismatch, >1014 plies)."""
+
+
+def sanitize_time_control(
+    tc: str | tuple[float | int, float | int] | list[float | int] | None,
+) -> tuple[int, int] | None:
+    """Convert PGN/API time controls to ``(base_sec, inc_sec)`` integer pairs or ``None``."""
+    if tc is None:
+        return None
+    if isinstance(tc, (tuple, list)):
+        if len(tc) != 2:
+            raise ValueError(f"Expected (base, inc) pair, got {tc!r}")
+        base, inc = float(tc[0]), float(tc[1])
+        if base <= 0:
+            return None
+        return max(1, int(round(base))), max(0, int(round(inc)))
+
+    raw = str(tc).strip()
+    if not raw or raw in {"-", "?"}:
+        return None
+    first_stage = raw.split(":", 1)[0].strip()
+    match = _STAGE_TC_RE.match(first_stage)
+    if not match:
+        return None
+    moves_str, base_str, inc_str = match.groups()
+    base = float(base_str)
+    inc = float(inc_str) if inc_str is not None else 0.0
+    if moves_str is not None and int(moves_str) == 1 and base >= 3600.0:
+        return None
+    if base <= 0:
+        return None
+    return max(1, int(round(base))), max(0, int(round(inc)))
 
 
 @dataclass
@@ -28,6 +72,7 @@ class PriorOutput:
     think_time_sec: float | None
     policy_entropy: float
     top1_top2_margin: float
+    all_move_logprobs: dict[str, float] | None = None
 
 
 def _finalize_prior_output(
@@ -54,21 +99,32 @@ def _finalize_prior_output(
     top_probs = probs_all[:keep].astype(np.float32)
     top_logits = logp_all[:keep].astype(np.float32)
 
+    all_move_logprobs = {m: float(lp) for (m, _), lp in zip(items, logp_all)}
+
     if keep < len(items):
         tail_mass = float(np.sum(probs_all[keep:]))
         tail_lse = float(math.log(max(tail_mass, 1e-30)))
     else:
         tail_lse = -1e9
 
+    # Normalize WDL defensively.
+    w_arr = np.clip(np.array(wdl, dtype=np.float64), 0.0, 1.0)
+    w_sum = float(w_arr.sum())
+    if w_sum > 0:
+        w_arr /= w_sum
+    else:
+        w_arr = np.array([0.33, 0.34, 0.33], dtype=np.float64)
+
     return PriorOutput(
         moves=top_moves,
         logits=top_logits,
         probs=top_probs,
         tail_logsumexp=tail_lse,
-        wdl=(float(wdl[0]), float(wdl[1]), float(wdl[2])),
+        wdl=(float(w_arr[0]), float(w_arr[1]), float(w_arr[2])),
         think_time_sec=None if think_time_sec is None else float(think_time_sec),
         policy_entropy=entropy,
         top1_top2_margin=margin,
+        all_move_logprobs=all_move_logprobs,
     )
 
 
@@ -85,8 +141,8 @@ class FrozenPrior(ABC):
         fen: str,
         white_elo: int | None,
         black_elo: int | None,
-        time_control: str | None,
-        clocks: list[float | None] | None,
+        time_control: str | tuple[int, int] | None,
+        clocks: Sequence[float | None] | None,
         top_k: int = 16,
     ) -> PriorOutput:
         """Return top-K legal moves, full-vocab log-probabilities, WDL, and think time."""
@@ -100,20 +156,92 @@ class Allie22Prior(FrozenPrior):
         repo_or_path: str = "yimingzhang/allie-2.2",
         *,
         search: int = 0,
+        threads: int = 1,
+        spin: float = 0.0,
+        backend: str = "rust",
+        fallback_on_unsupported: bool = False,
         **load_options,
     ) -> None:
+        search_int = int(search)
+        if search_int not in VALID_ALLIE_SEARCH_SIZES:
+            raise ValueError(
+                f"Invalid Allie search budget {search_int}; expected one of {VALID_ALLIE_SEARCH_SIZES}"
+            )
         try:
             from allie.lichess.api import Allie  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ImportError(
                 "Allie22Prior requires the optional `allie` package from "
-                "https://github.com/y0mingzhang/allie (see notebooks/chessoul_colab.ipynb "
-                "for installation instructions)."
+                "https://github.com/y0mingzhang/allie (run `bash scripts/install_allie_cpu.sh`)."
             ) from exc
 
-        self.name = f"allie-2.2s({search})" if search > 0 else "allie-2.2"
-        self.search = int(search)
-        self.engine = Allie.from_pretrained(repo_or_path, **load_options)
+        self.name = f"allie-2.2s({search_int})" if search_int > 0 else "allie-2.2"
+        self.repo_or_path = repo_or_path
+        self.search = search_int
+        self.threads = int(threads)
+        self.spin = float(spin)
+        self.backend = backend
+        self.fallback_on_unsupported = bool(fallback_on_unsupported)
+        self._fallback_prior = HeuristicPrior()
+
+        if search_int == 0 and backend == "rust":
+            try:
+                import allie_fast  # type: ignore[import-not-found]
+                from allie.lichess.engine import Engine as AllieEngine  # type: ignore[import-not-found]
+                from allie.lichess.engine import resolve  # type: ignore[import-not-found]
+
+                model_dir = Path(resolve(repo_or_path))
+                model_file = model_dir / "model.safetensors"
+                if not model_file.is_file():
+                    raise FileNotFoundError(f"Missing Allie weights file: {model_file}")
+                net = allie_fast.Engine(
+                    str(model_file),
+                    look=None,
+                    threads=self.threads,
+                    spin=self.spin,
+                )
+                self.engine = Allie(AllieEngine(net, constants=None))
+                self._backend_used = "rust"
+                return
+            except Exception as exc:
+                if backend == "rust" and not load_options.get("allow_pytorch_fallback", True):
+                    raise
+                self._backend_used = f"auto({exc.__class__.__name__})"
+
+        self.engine = Allie.from_pretrained(repo_or_path, threads=self.threads, **load_options)
+        if not hasattr(self, "_backend_used"):
+            self._backend_used = backend
+
+    def _validate_position(self, moves: list[str], fen: str) -> chess.Board:
+        if len(moves) > MAX_ALLIE_PLIES:
+            raise AllieUnsupportedPositionError(
+                f"Position has {len(moves)} plies, exceeding Allie 2.2 limit ({MAX_ALLIE_PLIES})"
+            )
+        board = chess.Board()
+        for u in moves:
+            try:
+                mv = chess.Move.from_uci(u)
+            except ValueError as exc:
+                raise AllieUnsupportedPositionError(f"Invalid UCI move in prefix: {u!r}") from exc
+            if mv not in board.legal_moves:
+                raise AllieUnsupportedPositionError(f"Illegal move {u!r} in prefix replay")
+            board.push(mv)
+
+        target = chess.Board(fen)
+        board_ep = board.ep_square if board.has_legal_en_passant() else None
+        target_ep = target.ep_square if target.has_legal_en_passant() else None
+        if (
+            board.board_fen() != target.board_fen()
+            or board.turn != target.turn
+            or board.castling_rights != target.castling_rights
+            or board_ep != target_ep
+        ):
+            raise AllieUnsupportedPositionError(
+                f"prefix_uci ({len(moves)} moves) does not replay from startpos to target FEN {fen!r}"
+            )
+        if target.legal_moves.count() == 0:
+            raise ValueError(f"Terminal position has no legal moves: {fen}")
+        return target
 
     def predict_topk(
         self,
@@ -122,20 +250,56 @@ class Allie22Prior(FrozenPrior):
         fen: str,
         white_elo: int | None,
         black_elo: int | None,
-        time_control: str | None,
-        clocks: list[float | None] | None,
+        time_control: str | tuple[int, int] | None,
+        clocks: Sequence[float | None] | None,
         top_k: int = 16,
     ) -> PriorOutput:
-        moves = [m for m in prefix_uci.split() if m]
-        w_elo = int(white_elo) if white_elo is not None else 2500
-        b_elo = int(black_elo) if black_elo is not None else 2500
-        tc = time_control if time_control and time_control not in {"-", "?"} else None
+        moves = [m for m in (prefix_uci or "").split() if m]
+        try:
+            self._validate_position(moves, fen)
+        except AllieUnsupportedPositionError:
+            if self.fallback_on_unsupported:
+                return self._fallback_prior.predict_topk(
+                    prefix_uci=prefix_uci,
+                    fen=fen,
+                    white_elo=white_elo,
+                    black_elo=black_elo,
+                    time_control=time_control,
+                    clocks=clocks,
+                    top_k=top_k,
+                )
+            raise
+
+        w_elo = int(max(400, min(4000, white_elo if white_elo is not None else 2500)))
+        b_elo = int(max(400, min(4000, black_elo if black_elo is not None else 2500)))
+        tc_pair = sanitize_time_control(time_control)
+
+        # Normalize clocks length cleanly and avoid Allie's slow autoregressive _clocks()
+        # loop when every clock entry is None (e.g. clockless OTB games).
+        norm_clocks: list[float | None] | None = None
+        if clocks is not None:
+            clk_list = list(clocks)
+            if len(clk_list) > len(moves):
+                clk_list = clk_list[: len(moves)]
+            elif len(clk_list) < len(moves):
+                clk_list = clk_list + [None] * (len(moves) - len(clk_list))
+            norm_clocks = [None if c is None else float(max(0.0, c)) for c in clk_list]
+
+        all_clocks_missing = bool(moves) and (norm_clocks is None or all(c is None for c in norm_clocks))
+        if all_clocks_missing:
+            # Passing time_control=None skips autoregressive clock imputation (~10x faster).
+            tc_arg = None
+            clocks_arg = [None] * len(moves)
+        else:
+            tc_arg = tc_pair
+            clocks_arg = norm_clocks if norm_clocks is not None else [None] * len(moves)
+
         out = self.engine.analyze(
             moves=moves,
             white_elo=w_elo,
             black_elo=b_elo,
-            time_control=tc,
-            clocks=clocks,
+            time_control=tc_arg,
+            clocks=clocks_arg,
             search=self.search,
         )
         return _finalize_prior_output(
@@ -173,15 +337,15 @@ class Maia3Prior(FrozenPrior):
         fen: str,
         white_elo: int | None,
         black_elo: int | None,
-        time_control: str | None,
-        clocks: list[float | None] | None,
+        time_control: str | tuple[int, int] | None,
+        clocks: Sequence[float | None] | None,
         top_k: int = 16,
     ) -> PriorOutput:
         raise NotImplementedError
 
 
 class HeuristicPrior(FrozenPrior):
-    """Fast, deterministic, zero-dependency chess prior for CPU smoke tests."""
+    """Fast, deterministic, zero-dependency chess prior for CPU smoke tests and fallbacks."""
 
     name = "heuristic_prior"
     _PIECE_VALUES = {
@@ -206,8 +370,8 @@ class HeuristicPrior(FrozenPrior):
         fen: str,
         white_elo: int | None,
         black_elo: int | None,
-        time_control: str | None,
-        clocks: list[float | None] | None,
+        time_control: str | tuple[int, int] | None,
+        clocks: Sequence[float | None] | None,
         top_k: int = 16,
     ) -> PriorOutput:
         board = chess.Board(fen)
@@ -239,7 +403,6 @@ class HeuristicPrior(FrozenPrior):
                 piece = board.piece_at(mv.from_square)
                 p_val = self._PIECE_VALUES[piece.piece_type] if piece else 1.0
                 s -= 0.12 * p_val
-            # Deterministic small tie-breaker so ranking is stable.
             s += 1e-3 * ((mv.from_square * 7 + mv.to_square * 13) % 17) / 17.0
             scores.append(s)
             ucis.append(mv.uci())
@@ -250,9 +413,8 @@ class HeuristicPrior(FrozenPrior):
         probs /= probs.sum()
         move_probs = {u: float(p) for u, p in zip(ucis, probs)}
 
-        # Rough material WDL proxy.
         mat = 0.0
-        for sq, piece in board.piece_map().items():
+        for _, piece in board.piece_map().items():
             val = self._PIECE_VALUES[piece.piece_type]
             mat += val if piece.color == board.turn else -val
         w = 1.0 / (1.0 + math.exp(-0.35 * (mat + 0.2)))
@@ -261,17 +423,13 @@ class HeuristicPrior(FrozenPrior):
         total = w + d + l
         wdl = (w / total, d / total, l / total)
 
-        # Simple clock-scaled baseline think-time proxy.
         last_clk = None
         if clocks:
             for c in reversed(clocks):
                 if c is not None:
                     last_clk = float(c)
                     break
-        if last_clk is not None:
-            think_proxy = float(np.clip(0.04 * last_clk, 0.2, 45.0))
-        else:
-            think_proxy = 3.0
+        think_proxy = float(np.clip(0.04 * last_clk, 0.2, 45.0)) if last_clk is not None else 3.0
 
         return _finalize_prior_output(
             move_probs,

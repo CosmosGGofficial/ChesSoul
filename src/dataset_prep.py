@@ -478,9 +478,10 @@ def parse_game_to_decision_rows(
         if clk_after is not None:
             clk_after = float(clk_after)
 
-        # Detect Lichess arena berserk on each player's first move.
+        # Detect Lichess arena berserk on each player's first move (Lichess only).
         if (
-            ply in (0, 1)
+            source == "lichess"
+            and ply in (0, 1)
             and base_sec is not None
             and base_sec > 0
             and clk_after is not None
@@ -496,14 +497,23 @@ def parse_game_to_decision_rows(
         has_clock = clk_before is not None and clk_after is not None
 
         think_time: float | None = None
-        if ply >= 2 and clk_before is not None and clk_after is not None:
+        if ply >= 2 and has_clock and clk_before is not None and clk_after is not None:
             inc_val = eff_inc[turn] if eff_inc[turn] is not None else 0.0
             raw_think = clk_before + inc_val - clk_after
             think_time = max(0.0, float(raw_think))
 
+        row_clk_before: float | None = clk_before if has_clock else None
+        row_opp_clk: float | None = opp_clk if has_clock else None
         clk_frac: float | None = None
-        if clk_before is not None and eff_base[turn] is not None and eff_base[turn] > 0:
+        if has_clock and clk_before is not None and eff_base[turn] is not None and eff_base[turn] > 0:
             clk_frac = max(0.0, min(1.5, float(clk_before) / float(eff_base[turn])))
+
+        opening_name = (headers.get("Opening") or "").strip()
+        if not opening_name:
+            eco_url = (headers.get("ECOUrl") or "").strip()
+            if eco_url and "/openings/" in eco_url:
+                slug = eco_url.rsplit("/openings/", 1)[-1].split("?", 1)[0].strip("/")
+                opening_name = re.sub(r"[-_]+", " ", slug).strip()
 
         if turn == is_target_white and ply >= profile.min_ply:
             move_san = board.san(move)
@@ -552,15 +562,15 @@ def parse_game_to_decision_rows(
                     "is_promotion": is_promotion,
                     "is_castling": is_castling,
                     "game_phase": phase,
-                    "clock_before_sec": clk_before,
-                    "clock_after_sec": clk_after,
-                    "opp_clock_sec": opp_clk,
+                    "clock_before_sec": row_clk_before,
+                    "clock_after_sec": clk_after if has_clock else None,
+                    "opp_clock_sec": row_opp_clk,
                     "think_time_sec": think_time,
                     "prev_think_time_sec": last_think[turn],
                     "clock_fraction": clk_frac,
                     "time_pressure_bucket": time_pressure_bucket(clk_frac),
                     "eco": (headers.get("ECO") or "").strip(),
-                    "opening": (headers.get("Opening") or "").strip(),
+                    "opening": opening_name,
                     "termination": (headers.get("Termination") or "").strip(),
                 }
             )
@@ -725,6 +735,43 @@ def build_dataset_splits(
     return manifest
 
 
+def load_games_from_parquet(parquet_path: str | Path) -> list[tuple[dict, list[dict]]]:
+    """Reconstruct (meta, rows) game tuples from an existing DECISION_SCHEMA Parquet file."""
+    path = Path(parquet_path)
+    if not path.exists():
+        return []
+    rows_all = pq.read_table(path).to_pylist()
+    grouped: dict[str, list[dict]] = {}
+    for r in rows_all:
+        gid = str(r["game_id"])
+        grouped.setdefault(gid, []).append(r)
+
+    games: list[tuple[dict, list[dict]]] = []
+    for gid, rows in grouped.items():
+        rows.sort(key=lambda x: int(x["ply"]))
+        first = rows[0]
+        moves_str = " ".join(str(x["move_uci"]) for x in rows)
+        moves_hash = hashlib.sha1(moves_str.encode("utf-8")).hexdigest()[:16]
+        fallback_key = (
+            int(first["timestamp_utc"]),
+            str(first.get("white_name") or "").lower(),
+            str(first.get("black_name") or "").lower(),
+            moves_hash,
+        )
+        meta = {
+            "game_id": gid,
+            "fallback_key": fallback_key,
+            "source": str(first["source"]),
+            "timestamp_utc": int(first["timestamp_utc"]),
+            "date_iso": str(first.get("date_iso") or ""),
+            "time_class": str(first.get("time_class") or "unknown"),
+            "num_rows": len(rows),
+            "has_any_clock": any(bool(r.get("has_clock")) for r in rows),
+        }
+        games.append((meta, rows))
+    return games
+
+
 def run_dataset_prep(
     profile: PlayerProfile,
     *,
@@ -734,19 +781,32 @@ def run_dataset_prep(
     max_otb: int | None = None,
     lichess_token: str | None = None,
     skip_missing_otb: bool = True,
+    merge_parquet_paths: list[str | Path] | None = None,
+    since_ms: int | None = None,
 ) -> dict:
     """Fetch, parse, deduplicate, split, and save Parquet data for a PlayerProfile."""
     collected_games: list[tuple[dict, list[dict]]] = []
 
+    for mp in merge_parquet_paths or []:
+        existing = load_games_from_parquet(mp)
+        if existing:
+            print(f"[dataset_prep] Merged {len(existing)} existing games from {mp}")
+            collected_games.extend(existing)
+
     if max_lichess > 0:
         for username in profile.lichess_usernames:
             print(f"[dataset_prep] Fetching up to {max_lichess} Lichess games for {username}...")
-            pgns = fetch_lichess_pgns(
-                username,
-                max_games=max_lichess,
-                time_classes=profile.time_classes,
-                token=lichess_token,
-            )
+            try:
+                pgns = fetch_lichess_pgns(
+                    username,
+                    max_games=max_lichess,
+                    time_classes=profile.time_classes,
+                    since_ms=since_ms,
+                    token=lichess_token,
+                )
+            except requests.RequestException as exc:
+                print(f"[dataset_prep]   WARN: Lichess fetch failed for {username}: {exc}")
+                pgns = []
             parsed = 0
             for pgn_text, tc_override in pgns:
                 meta, rows = parse_game_to_decision_rows(
@@ -823,6 +883,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--otb-pgn", nargs="*", default=None, help="Local OTB PGN path(s)")
     parser.add_argument("--otb-alias", nargs="*", default=None, help="OTB PGN name alias(es)")
     parser.add_argument(
+        "--merge-parquet",
+        nargs="*",
+        default=None,
+        help="Optional existing DECISION_SCHEMA Parquet file(s) to merge and deduplicate",
+    )
+    parser.add_argument(
         "--time-classes",
         nargs="*",
         default=None,
@@ -832,6 +898,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-lichess", type=int, default=0, help="Max games per Lichess user")
     parser.add_argument("--max-chesscom", type=int, default=0, help="Max games per Chess.com user")
     parser.add_argument("--max-otb", type=int, default=None, help="Max games per OTB PGN file")
+    parser.add_argument("--since-ms", type=int, default=None, help="Optional Lichess lower-bound epoch ms")
     parser.add_argument("--out-dir", type=str, default="data/processed", help="Output directory")
     parser.add_argument(
         "--strict-otb",
@@ -861,6 +928,8 @@ def main(argv: list[str] | None = None) -> int:
         max_chesscom=args.max_chesscom,
         max_otb=args.max_otb,
         skip_missing_otb=not args.strict_otb,
+        merge_parquet_paths=args.merge_parquet,
+        since_ms=args.since_ms,
     )
     return 0
 

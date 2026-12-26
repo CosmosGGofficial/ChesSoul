@@ -121,9 +121,12 @@ def evaluate_predictions(
     target_mc = np.asarray(data["target_move_class"], dtype=np.int64)
     think_true = np.asarray(data["think_time_sec"], dtype=np.float64)
     has_clock = np.asarray(data["has_clock"], dtype=np.float64) > 0.5
-    clock_before = np.asarray(data["clock_before_sec"], dtype=np.float64)
+    clock_before = np.asarray(
+        data.get("clock_before_sec", np.full(len(target_idx), 180.0)), dtype=np.float64
+    )
     bucket_id = np.asarray(data["bucket_id"], dtype=np.int64)
     game_id = np.asarray(data["game_id"], dtype=np.int64)
+    out_scale = np.asarray(preds.get("outside_logit_scale", 1.0), dtype=np.float64)
 
     n = len(target_idx)
     ar = np.arange(n)
@@ -131,7 +134,11 @@ def evaluate_predictions(
     # 1. Move prediction & calibration.
     in_topk = target_idx >= 0
     safe_idx = np.maximum(target_idx, 0)
-    chosen_logp = np.where(in_topk, cand_log_probs[ar, safe_idx], target_outside_logp - log_z)
+    chosen_logp = np.where(
+        in_topk,
+        cand_log_probs[ar, safe_idx],
+        target_outside_logp * out_scale - log_z,
+    )
     nll_per_pos = -chosen_logp
     ce = float(np.mean(nll_per_pos))
     ppl = float(math.exp(min(ce, 20.0)))
@@ -275,10 +282,18 @@ def evaluate_predictions(
         "cpl_gap": cpl_gap,
         "human_blunder_rate_100cp": human_b100,
         "model_blunder_rate_100cp": model_b100,
-        "blunder_rate_ratio_100cp": float(model_b100 / max(human_b100, 1e-6)) if human_b100 > 0 else 1.0,
+        "blunder_rate_ratio_100cp": (
+            float(model_b100 / human_b100)
+            if human_b100 > 0
+            else (None if model_b100 > 0 else 1.0)
+        ),
         "human_blunder_rate_200cp": human_b200,
         "model_blunder_rate_200cp": model_b200,
-        "blunder_rate_ratio_200cp": float(model_b200 / max(human_b200, 1e-6)) if human_b200 > 0 else 1.0,
+        "blunder_rate_ratio_200cp": (
+            float(model_b200 / human_b200)
+            if human_b200 > 0
+            else (None if model_b200 > 0 else 1.0)
+        ),
         "blunder_profile_l1": blunder_profile_l1,
         "quiet_kl_from_prior": quiet_kl,
         "tactical_override_acc": override_acc,
@@ -326,11 +341,15 @@ def run_counterfactual_clock_probe(
     pid = torch.as_tensor(data["player_id"], dtype=torch.long, device=device)
     cand_cpl = np.asarray(data["cand_cpl"], dtype=np.float64)
 
-    # Indices: clock_fraction=2, log_clock_sec=3.
+    # Indices: clock_fraction=2, log_clock_sec=3, log_opp_clock_sec=4, clock_diff_norm=5.
+    implied_base = max(1.0, float(comfortable_sec) / max(float(comfortable_frac), 1e-3))
+    opp_sec = torch.expm1(xf_hi[:, 4].clamp(0.0, 12.0))
     xf_hi[:, 2] = float(comfortable_frac)
     xf_hi[:, 3] = math.log1p(comfortable_sec)
+    xf_hi[:, 5] = ((float(comfortable_sec) - opp_sec) / implied_base).clamp(-1.0, 1.0)
     xf_lo[:, 2] = float(critical_frac)
     xf_lo[:, 3] = math.log1p(critical_sec)
+    xf_lo[:, 5] = ((float(critical_sec) - opp_sec) / implied_base).clamp(-1.0, 1.0)
 
     out_hi = model(cf, xf_hi, pl, tlse, cm, pid)
     out_lo = model(cf, xf_lo, pl, tlse, cm, pid)

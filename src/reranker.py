@@ -274,11 +274,14 @@ class StylePreservingTacticalReranker(nn.Module):
         cand_mask: np.ndarray | torch.Tensor | None = None,
         cand_cpl: np.ndarray | None = None,
         clock_before_sec: float = 180.0,
+        inc_sec: float = 0.0,
+        reserve_sec: float = 0.3,
+        allowed_moves: set[str] | list[str] | None = None,
         player_id: int = 1,
         temperature: float = 0.0,
         rng: np.random.Generator | None = None,
     ) -> dict[str, Any]:
-        """Simulate both the player's move and thinking duration on a single position."""
+        """Simulate both the player's move and reserve-guarded thinking duration on one position."""
         was_training = self.training
         self.eval()
         device = next(self.parameters()).device
@@ -309,23 +312,44 @@ class StylePreservingTacticalReranker(nn.Module):
         probs_m = out["cand_probs"][0, :m].cpu().numpy().astype(np.float64)
         probs_renorm = probs_m / max(probs_m.sum(), 1e-12)
 
+        eligible = list(range(m))
+        if allowed_moves is not None:
+            allowed_set = set(allowed_moves)
+            filtered = [i for i in range(m) if cand_moves[i] in allowed_set]
+            if filtered:
+                eligible = filtered
+
+        elig_logits = logits_m[eligible]
         if temperature <= 0.0:
-            chosen_idx = int(np.argmax(logits_m))
+            chosen_idx = eligible[int(np.argmax(elig_logits))]
         else:
-            scaled = (logits_m - logits_m.max()) / float(temperature)
+            scaled = (elig_logits - elig_logits.max()) / float(temperature)
             w = np.exp(scaled)
             w /= w.sum()
             gen = rng or np.random.default_rng()
-            chosen_idx = int(gen.choice(m, p=w))
+            chosen_idx = eligible[int(gen.choice(len(eligible), p=w))]
 
         mu = float(out["time_mu"][0].cpu().item())
         sigma = float(torch.exp(out["time_log_sigma"][0]).cpu().item())
-        expected_sec = float(np.clip(math.expm1(mu + 0.5 * sigma * sigma), 0.0, max(0.0, clock_before_sec)))
+
+        clk = max(0.0, float(clock_before_sec))
+        if clk <= 0.05:
+            cap = clk
+            floor_s = 0.0
+        else:
+            raw_cap = min(clk - float(reserve_sec), clk * 0.45 + max(0.0, float(inc_sec)))
+            cap = min(clk, max(0.05, raw_cap))
+            floor_s = min(0.05, cap)
+
+        median_sec = float(np.clip(math.expm1(mu), floor_s, cap))
+        expected_sec = float(np.clip(math.expm1(mu + 0.5 * sigma * sigma), floor_s, cap))
         gen = rng or np.random.default_rng()
-        sampled_sec = float(
-            np.clip(math.expm1(gen.normal(mu, sigma)), 0.0, max(0.0, clock_before_sec))
+        sampled_sec = float(np.clip(math.expm1(gen.normal(mu, sigma)), floor_s, cap))
+        expected_cpl = (
+            float(np.sum(probs_renorm * np.asarray(cand_cpl[:m], dtype=np.float64)))
+            if cand_cpl is not None
+            else None
         )
-        expected_cpl = float(np.sum(probs_renorm * np.asarray(cand_cpl[:m], dtype=np.float64))) if cand_cpl is not None else None
 
         if was_training:
             self.train()
@@ -333,6 +357,7 @@ class StylePreservingTacticalReranker(nn.Module):
         return {
             "move_uci": cand_moves[chosen_idx],
             "move_probs": {cand_moves[i]: float(probs_m[i]) for i in range(m)},
+            "median_think_sec": median_sec,
             "expected_think_sec": expected_sec,
             "sampled_think_sec": sampled_sec,
             "time_mu": mu,
@@ -373,12 +398,14 @@ class ChesSoulLoss(nn.Module):
         in_topk = target_idx >= 0
         safe_idx = target_idx.clamp_min(0)
         gathered_logp = out["cand_log_probs"].gather(1, safe_idx.unsqueeze(1)).squeeze(1)
-        outside_logp = target_outside_logp - out["log_z"]
+        out_scale = out.get("outside_logit_scale", 1.0)
+        outside_logp = target_outside_logp * out_scale - out["log_z"]
         chosen_logp = torch.where(in_topk, gathered_logp, outside_logp)
         move_nll = -chosen_logp.mean()
 
         # Exact full-vocab KL(pi_theta || pi_base) weighted by (1 - sharpness).
-        tail_prob = torch.exp((batch["tail_logsumexp"] - out["log_z"]).clamp_min(-40.0))
+        tail_lse_eff = out.get("tail_logsumexp", batch["tail_logsumexp"])
+        tail_prob = torch.exp((tail_lse_eff - out["log_z"]).clamp_min(-40.0))
         tail_kl_term = tail_prob * (out["base_log_z"] - out["log_z"])
         top_kl_term = (
             out["cand_probs"] * (out["cand_log_probs"] - out["base_log_probs"]).clamp(-40.0, 40.0) * cand_mask
@@ -430,8 +457,9 @@ class TemperatureScaler(nn.Module):
         player_id: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         temp = torch.exp(self.log_temp).clamp(0.2, 5.0)
-        adj_logits = prior_logits / temp
-        scaled_tail = tail_logsumexp / temp
+        inv_temp = 1.0 / temp
+        adj_logits = prior_logits * inv_temp
+        scaled_tail = tail_logsumexp * inv_temp
         cand_log_probs, log_z = _full_vocab_log_norm(adj_logits, cand_mask, scaled_tail)
         base_log_probs, base_log_z = _full_vocab_log_norm(prior_logits, cand_mask, tail_logsumexp)
         base_think_log = context_features[:, 11]
@@ -441,6 +469,9 @@ class TemperatureScaler(nn.Module):
             "cand_log_probs": cand_log_probs,
             "cand_probs": torch.exp(cand_log_probs.clamp_min(-40.0)) * cand_mask,
             "log_z": log_z,
+            "tail_logsumexp": scaled_tail,
+            "tail_log_probs": scaled_tail - log_z,
+            "outside_logit_scale": inv_temp.expand(prior_logits.shape[0]),
             "base_log_probs": base_log_probs,
             "base_probs": torch.exp(base_log_probs.clamp_min(-40.0)) * cand_mask,
             "base_log_z": base_log_z,
