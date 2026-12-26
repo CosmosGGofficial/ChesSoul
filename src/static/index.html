@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ChesSoul — Magnus Carlsen Behavioral Studio</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">CS</div>
+        <div>
+          <h1 class="brand-title">ChesSoul <span class="brand-badge">ALPHA</span></h1>
+          <p class="brand-subtitle">Style-Preserving Tactical Reranker · Magnus Carlsen on Allie 2.2 + Stockfish 16</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <label class="ctrl-pill" title="Choose your color">
+          <span>Side</span>
+          <select id="color-select" name="color" aria-label="Play color">
+            <option value="white" selected>White</option>
+            <option value="black">Black</option>
+          </select>
+        </label>
+
+        <label class="ctrl-pill" title="Time control">
+          <span>Clock</span>
+          <select id="tc-select" name="time_control" aria-label="Time control">
+            <option value="60+0">1+0 Bullet</option>
+            <option value="180+0" selected>3+0 Blitz</option>
+            <option value="180+2">3+2 Blitz</option>
+            <option value="300+0">5+0 Blitz</option>
+            <option value="600+0">10+0 Rapid</option>
+          </select>
+        </label>
+
+        <label class="ctrl-pill temp-pill" title="Sampling temperature (0.0 = deterministic greedy)">
+          <span>Temp <strong id="temp-value">0.60</strong></span>
+          <input id="temp-slider" type="range" min="0" max="1.5" step="0.05" value="0.6" aria-label="Temperature">
+          <button id="temp-greedy-btn" type="button" class="mini-btn" title="Set greedy temperature 0.0">0.0</button>
+        </label>
+
+        <label class="toggle-pill" title="Replay Magnus's predicted think time before his move lands">
+          <input id="pacing-toggle" type="checkbox" checked>
+          <span>Authentic Pacing</span>
+        </label>
+
+        <button id="new-game-btn" type="button" class="primary-btn">New Game</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Left: Chessboard & Dual Clocks -->
+      <section class="board-column" aria-label="Chessboard Arena">
+        <div class="player-strip" id="top-strip">
+          <div class="player-meta">
+            <span class="avatar avatar-magnus" id="top-avatar">MC</span>
+            <div>
+              <div class="player-name" id="top-name">Magnus Carlsen (ChesSoul)</div>
+              <div class="player-tag" id="top-tag">Allie 2.2 + Tactical Reranker</div>
+            </div>
+          </div>
+          <div class="clock-box" id="top-clock" data-testid="top-clock">3:00.0</div>
+        </div>
+
+        <div class="board-stage">
+          <div id="chessboard" data-testid="chessboard" class="chessboard" data-orientation="white" role="grid" aria-label="Chessboard"></div>
+          <div id="thinking-banner" class="thinking-banner hidden" role="status" aria-live="polite">
+            <span class="pulse-dot"></span>
+            <span id="thinking-text">Magnus is thinking…</span>
+            <button id="skip-wait-btn" type="button" class="mini-btn">Instant</button>
+          </div>
+          <div id="promo-modal" class="promo-modal hidden" role="dialog" aria-modal="true" aria-label="Choose promotion piece">
+            <div class="promo-card">
+              <div class="promo-title">Promote pawn</div>
+              <div class="promo-choices" id="promo-choices"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="player-strip" id="bottom-strip">
+          <div class="player-meta">
+            <span class="avatar avatar-human" id="bottom-avatar">YOU</span>
+            <div>
+              <div class="player-name" id="bottom-name">You</div>
+              <div class="player-tag" id="bottom-tag">Ready to play</div>
+            </div>
+          </div>
+          <div class="clock-box" id="bottom-clock" data-testid="bottom-clock">3:00.0</div>
+        </div>
+
+        <div class="board-actions">
+          <div class="action-group">
+            <button id="flip-btn" type="button" class="ghost-btn">Flip Board</button>
+            <button id="undo-btn" type="button" class="ghost-btn">Undo</button>
+            <button id="resign-btn" type="button" class="ghost-btn danger-btn">Resign</button>
+          </div>
+          <div class="action-group">
+            <button id="copy-pgn-btn" type="button" class="ghost-btn">Copy PGN</button>
+            <button id="download-pgn-btn" type="button" class="ghost-btn">Export PGN</button>
+          </div>
+        </div>
+
+        <div id="status-bar" class="status-bar" role="status" aria-live="polite">
+          Starting new game…
+        </div>
+      </section>
+
+      <!-- Right: X-Ray Inspector, Move Log, Evaluation Results -->
+      <section class="inspector-column" aria-label="ChesSoul Inspector">
+        <div class="tab-bar" role="tablist">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="xray">X-Ray Inspector</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="movelog">Move Log</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="eval">Evaluation Results</button>
+        </div>
+
+        <!-- Tab 1: X-Ray + Counterfactual Clock Sandbox -->
+        <div id="tab-xray" class="tab-panel active" role="tabpanel">
+          <div class="panel-card">
+            <div class="card-header">
+              <h2>Last Engine Decision</h2>
+              <div id="override-badge" class="badge badge-neutral">Awaiting move</div>
+            </div>
+            <div class="kpi-grid">
+              <div class="kpi">
+                <span class="kpi-label">Selected Move</span>
+                <span class="kpi-value" id="xray-move">—</span>
+              </div>
+              <div class="kpi">
+                <span class="kpi-label">Think Time</span>
+                <span class="kpi-value" id="xray-think">—</span>
+              </div>
+              <div class="kpi">
+                <span class="kpi-label">Expected CPL</span>
+                <span class="kpi-value" id="xray-cpl">—</span>
+              </div>
+              <div class="kpi">
+                <span class="kpi-label">Prior Backend</span>
+                <span class="kpi-value kpi-small" id="xray-prior">—</span>
+              </div>
+            </div>
+
+            <div class="meter-row">
+              <div class="meter-label">
+                <span>Tactical Gate γ</span>
+                <strong id="gate-val">0.00</strong>
+              </div>
+              <div class="meter-track"><div id="gate-bar" class="meter-fill fill-amber" style="width: 0%"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-label">
+                <span>Position Sharpness σ</span>
+                <strong id="sharp-val">0.00</strong>
+              </div>
+              <div class="meter-track"><div id="sharp-bar" class="meter-fill fill-cyan" style="width: 0%"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-label">
+                <span>Allie W / D / L</span>
+                <strong id="wdl-val">— / — / —</strong>
+              </div>
+              <div class="wdl-bar">
+                <div id="wdl-w" class="wdl-seg wdl-win" style="width: 34%"></div>
+                <div id="wdl-d" class="wdl-seg wdl-draw" style="width: 32%"></div>
+                <div id="wdl-l" class="wdl-seg wdl-loss" style="width: 34%"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header">
+              <h2>Log-Normal Think-Time Curve</h2>
+              <span class="badge badge-subtle" id="xray-bucket">comfortable</span>
+            </div>
+            <div class="curve-wrap">
+              <svg id="think-time-curve" data-testid="think-time-curve" class="think-time-svg" viewBox="0 0 420 116" role="img" aria-label="Predicted Log-Normal think-time distribution">
+                <line x1="28" y1="92" x2="404" y2="92" stroke="#334155" stroke-width="1"></line>
+                <text x="210" y="54" fill="#64748b" font-size="11" text-anchor="middle">Play a move to inspect Magnus's think-time density</text>
+              </svg>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header">
+              <h2>Counterfactual Clock Sandbox</h2>
+              <span class="badge badge-subtle" id="cf-badge">Live probe</span>
+            </div>
+            <p class="panel-hint">Slide remaining time on the exact same board to test how Magnus adapts speed and risk.</p>
+            <div class="cf-controls">
+              <label for="counterfactual-clock" class="cf-label">
+                Clock override: <strong id="cf-clock-readout">180s</strong>
+              </label>
+              <input id="counterfactual-clock" data-testid="counterfactual-clock-slider" type="range" min="1" max="180" step="1" value="180" aria-label="Counterfactual clock override in seconds">
+            </div>
+            <div class="cf-summary" id="cf-summary">
+              Move the slider to run a counterfactual clock probe.
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header">
+              <h2>Top-K Candidate Reranking</h2>
+              <span class="panel-sub" id="cand-count">Allie 2.2 → ChesSoul</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table" id="candidate-table">
+                <thead>
+                  <tr>
+                    <th>Move</th>
+                    <th>Prior</th>
+                    <th>ChesSoul</th>
+                    <th>Δ Logit</th>
+                    <th>CPL</th>
+                  </tr>
+                </thead>
+                <tbody id="candidate-tbody">
+                  <tr><td colspan="5" class="muted-cell">No candidates analyzed yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Move Log -->
+        <div id="tab-movelog" class="tab-panel" role="tabpanel">
+          <div class="panel-card">
+            <div class="card-header">
+              <h2>Game Move Log</h2>
+              <span class="panel-sub" id="ply-count">0 plies</span>
+            </div>
+            <div class="table-scroll tall-scroll">
+              <table class="data-table" id="movelog-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>White</th>
+                    <th>Black</th>
+                  </tr>
+                </thead>
+                <tbody id="movelog-tbody">
+                  <tr><td colspan="3" class="muted-cell">Game hasn't started yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Evaluation Results -->
+        <div id="tab-eval" class="tab-panel" role="tabpanel">
+          <div class="panel-card">
+            <div class="card-header">
+              <h2>Locked Benchmark (Magnus Test Set)</h2>
+              <span class="panel-sub" id="eval-meta">Loading…</span>
+            </div>
+            <div id="eval-empty" class="empty-banner hidden">
+              Evaluation summary not available for the configured <code>--eval-dir</code>. Gameplay remains active.
+            </div>
+            <div class="table-scroll" id="eval-table-wrap">
+              <table class="data-table eval-table" id="eval-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>NLL ↓</th>
+                    <th>Top-1 ↑</th>
+                    <th>Top-3 ↑</th>
+                    <th>Time MAE ↓</th>
+                    <th>Quiet KL</th>
+                    <th>TT CPL Err</th>
+                  </tr>
+                </thead>
+                <tbody id="eval-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header">
+              <h2>Benchmark Figures</h2>
+              <span class="panel-sub">Click any figure to enlarge</span>
+            </div>
+            <div class="figures-grid" id="figures-grid"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Lightbox Modal for Evaluation Figures -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Enlarged figure">
+    <button id="lightbox-close" type="button" class="lightbox-close" aria-label="Close">×</button>
+    <img id="lightbox-img" src="" alt="Evaluation figure">
+    <div id="lightbox-caption" class="lightbox-caption"></div>
+  </div>
+
+  <script src="/static/pieces.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
